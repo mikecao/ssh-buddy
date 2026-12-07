@@ -22,4 +22,7 @@ Run `cargo dev` to build and launch ssh-buddy. Run `cargo release` to build the 
 
 Both aliases enable the OpenSSL key backend. On x64 Windows with MSVC, the project defaults to the static OpenSSL libraries in `C:\Program Files\OpenSSL-Win64`. If your installation differs, override the target-specific environment variables listed in `.cargo/config.toml`.
 
-JetBrains Mono is bundled under the SIL Open Font License in `assets/OFL.txt`.
+## License
+
+ssh-buddy is licensed under the [MIT License](LICENSE).
+The bundled JetBrains Mono font is licensed under the [SIL Open Font License](assets/OFL.txt).
