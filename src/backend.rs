@@ -148,6 +148,7 @@ pub struct Entry {
     pub path: PathBuf,
     pub dir: bool,
     pub size: Option<u64>,
+    pub modified: Option<i64>,
 }
 pub fn is_dotfile(path: &Path) -> bool {
     path.file_name()
@@ -459,6 +460,7 @@ fn worker(
                                 path,
                                 dir: s.is_dir(),
                                 size: (!s.is_dir()).then_some(s.size).flatten(),
+                                modified: s.mtime.and_then(|t| i64::try_from(t).ok()),
                             })
                             .collect();
                         Ok(Event::Listing(path, entries, branch))

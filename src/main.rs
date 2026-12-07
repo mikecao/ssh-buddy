@@ -214,6 +214,19 @@ fn human_size(bytes: u64) -> String {
         format!("{v:.1} {}", UNITS[u])
     }
 }
+fn format_modified(secs: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp(secs, 0).map(|dt| {
+        dt.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    })
+}
+fn system_time_secs(t: std::time::SystemTime) -> Option<i64> {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
+    }
+}
 /// 130 -> "2m 10s"
 fn duration(secs: u64) -> String {
     match secs {
@@ -513,13 +526,20 @@ fn local_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
             let e = e.ok()?;
             let ty = e.file_type().ok()?;
             let path = e.path();
-            ((ty.is_file() || ty.is_dir()) && !backend::is_dotfile(&path)).then(|| Entry {
-                path,
-                dir: ty.is_dir(),
-                size: ty
-                    .is_file()
-                    .then(|| e.metadata().ok().map(|m| m.len()))
-                    .flatten(),
+            ((ty.is_file() || ty.is_dir()) && !backend::is_dotfile(&path)).then(|| {
+                let meta = e.metadata().ok();
+                Entry {
+                    path,
+                    dir: ty.is_dir(),
+                    size: ty
+                        .is_file()
+                        .then(|| meta.as_ref().map(|m| m.len()))
+                        .flatten(),
+                    modified: meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(system_time_secs),
+                }
             })
         })
         .collect();
@@ -992,12 +1012,20 @@ impl Buddy {
                                 .when(is_dir, |el| el.child(folder_icon(expanded)))
                                 .child(div().truncate().child(basename(&p))),
                         )
-                        .when_some(e.size, |el, size| {
+                        .when(e.size.is_some() || e.modified.is_some(), |el| {
                             el.child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
                                     .flex_shrink_0()
                                     .text_color(rgb(0x8899a6))
-                                    .child(human_size(size)),
+                                    .when_some(e.size, |el, size| {
+                                        el.child(div().text_right().child(human_size(size)))
+                                    })
+                                    .when_some(e.modified.and_then(format_modified), |el, dt| {
+                                        el.child(dt)
+                                    }),
                             )
                         })
                         .when(is_dir, |el| {

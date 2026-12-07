@@ -5509,6 +5509,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "chrono",
  "dirs 6.0.0",
  "embed-resource",
  "gpui",
