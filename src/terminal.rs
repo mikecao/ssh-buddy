@@ -8,6 +8,52 @@ pub struct Terminal {
     pub focus: FocusHandle,
 }
 
+actions!(terminal, [SendTab, SendBackTab]);
+const CONTEXT: &str = "Terminal";
+/// gpui-component binds Tab and Shift+Tab at the window to move focus, and
+/// bindings run before key handlers, so the terminal never saw them. These
+/// bindings sit deeper, so they win while the terminal has focus.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", SendTab, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", SendBackTab, Some(CONTEXT)),
+    ]);
+}
+impl Terminal {
+    fn send(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.parser.set_scrollback(0);
+        let _ = self.input.send(TerminalInput::Keys(bytes.to_vec()));
+        cx.notify()
+    }
+    /// Sends the clipboard's text to the shell as if typed.
+    fn paste(&mut self, cx: &App) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        // Enter sends \r, so line breaks must too; Windows' \r\n would
+        // otherwise press Enter twice per line.
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        // Programs that ask for it (bash, zsh, vim) are told where the paste
+        // starts and ends, so they insert it as text instead of running each
+        // line. The end marker is removed from the text so it cannot end the
+        // paste early.
+        let bytes = if self.parser.screen().bracketed_paste() {
+            format!("\x1b[200~{}\x1b[201~", text.replace("\x1b[201~", ""))
+        } else {
+            text
+        };
+        self.parser.set_scrollback(0);
+        let _ = self.input.send(TerminalInput::Keys(bytes.into_bytes()));
+    }
+}
+/// Ctrl+V, Ctrl+Shift+V and Shift+Insert paste, as in Windows Terminal, so
+/// Ctrl+V never reaches the shell as ^V.
+fn is_paste(k: &Keystroke) -> bool {
+    let m = &k.modifiers;
+    (m.control && !m.alt && k.key.eq_ignore_ascii_case("v"))
+        || (m.shift && !m.control && k.key == "insert")
+}
+
 const FG: u32 = 0xd2dbe1;
 const SURFACE: u32 = 0x0b0f13;
 const ANSI: [u32; 16] = [
@@ -138,11 +184,25 @@ impl Render for Terminal {
                 .flex()
                 .flex_col()
                 .bg(rgb(SURFACE))
+                .key_context(CONTEXT)
                 .track_focus(&self.focus)
+                .on_action(c.listener(|s, _: &SendTab, _, cx| s.send(b"\t", cx)))
+                .on_action(c.listener(|s, _: &SendBackTab, _, cx| s.send(b"\x1b[Z", cx)))
                 .on_mouse_down(MouseButton::Left, c.listener(|s, _, w, _| s.focus.focus(w)))
+                // Right-click pastes, as in PuTTY and the Windows console.
+                .on_mouse_down(
+                    MouseButton::Right,
+                    c.listener(|s, _, w, cx| {
+                        s.focus.focus(w);
+                        s.paste(cx);
+                        cx.notify()
+                    }),
+                )
                 .on_key_down(c.listener(|s, e: &KeyDownEvent, _, cx| {
                     let k = &e.keystroke;
-                    if k.modifiers.shift && matches!(k.key.as_str(), "pageup" | "pagedown") {
+                    if is_paste(k) {
+                        s.paste(cx);
+                    } else if k.modifiers.shift && matches!(k.key.as_str(), "pageup" | "pagedown") {
                         let screen = s.parser.screen();
                         let offset = screen.scrollback();
                         let step = usize::from(screen.size().0);
@@ -151,7 +211,7 @@ impl Render for Terminal {
                         } else {
                             offset.saturating_sub(step)
                         });
-                    } else if let Some(bytes) = key(k, cx) {
+                    } else if let Some(bytes) = key(k) {
                         s.parser.set_scrollback(0);
                         let _ = s.input.send(TerminalInput::Keys(bytes));
                     } else {

@@ -28,3 +28,8 @@ debug = 0
 
 [features]
 openssl-keys = ["ssh2/openssl-on-win32"]
+
+# libssh2 does the packet framing, MACs and SFTP bookkeeping for every byte
+# transferred; unoptimised C makes debug builds needlessly slow at it.
+[profile.dev.package.libssh2-sys]
+opt-level = 3

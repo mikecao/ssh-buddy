@@ -462,11 +462,13 @@ fn job(
             dst,
         } => {
             let _ = files.send_blocking(Event::Job(id, "Transferring".into(), false));
-            // Bytes safely at the destination, whether this job created the
-            // remote file, and the download's temporary file: all survive a
+            // Bytes safely at the destination, whether the remote file holds
+            // this upload, and the download's temporary file: all survive a
             // reconnect, so the next try carries on rather than starting over.
+            // A failed upload's partial file stays, so the next upload of the
+            // same file resumes it.
             let done = Cell::new(0u64);
-            let created = Cell::new(false);
+            let ours = Cell::new(false);
             let mut tmp = None;
             let report = |done, total, rate| {
                 let _ = files.send_blocking(Event::Progress(id, done, total, rate));
@@ -474,9 +476,7 @@ fn job(
             let (mut tries, mut resumed_at) = (0, 0);
             let res = loop {
                 let attempt = match conn {
-                    Ok(c) if upload => {
-                        put(&c.sftp, &src, &dst, &created, &done, cancelled, &report)
-                    }
+                    Ok(c) if upload => put(&c.sftp, &src, &dst, &ours, &done, cancelled, &report),
                     Ok(c) => get(&c.sftp, &src, &dst, &mut tmp, &done, cancelled, &report),
                     Err(e) => Err(anyhow::anyhow!("{e:#}")),
                 };
@@ -505,17 +505,6 @@ fn job(
                     other => break other,
                 }
             };
-            // Never leave half an upload behind. Only a file this job created
-            // is removed, and on a fresh connection if the old one is dead.
-            if res.is_err() && created.get() {
-                let _ = with_sftp(
-                    conn,
-                    p,
-                    pass,
-                    || !cancelled.load(Ordering::Acquire),
-                    |s| Ok(s.unlink(&dst)?),
-                );
-            }
             let _ = files.send_blocking(Event::Job(
                 id,
                 res.map(|_| "Complete".into())
@@ -550,42 +539,73 @@ fn job(
     }
 }
 type Report<'a> = &'a dyn Fn(u64, u64, f64);
-/// Uploads `src` to `dst`. Once this job has created `dst`, a later call
-/// carries on from where the last one stopped.
+/// Uploads `src` to `dst`, carrying on from whatever part of it is already
+/// there: from an earlier try in this job, or a previous upload that broke
+/// off. `ours` is set once `dst` is known to hold the start of `src`.
 fn put(
     s: &Sftp,
     src: &Path,
     dst: &Path,
-    created: &Cell<bool>,
+    ours: &Cell<bool>,
     done: &Cell<u64>,
     cancelled: &AtomicBool,
     report: Report,
 ) -> Result<()> {
     let mut input = fs::File::open(src)?;
     let total = input.metadata()?.len();
-    let mut out = if created.get() {
-        // `done` counts only bytes the server acknowledged, so they are in
-        // the file; the file's size may include writes that never finished.
-        let at = done.get().min(s.stat(dst)?.size.unwrap_or(0));
-        let mut out = s.open_mode(dst, OpenFlags::WRITE, 0o600, OpenType::File)?;
-        out.seek(SeekFrom::Start(at))?;
-        input.seek(SeekFrom::Start(at))?;
-        done.set(at);
-        out
-    } else {
-        let out = s
-            .open_mode(
-                dst,
-                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
-                0o600,
-                OpenType::File,
-            )
-            .context("Cannot create destination (it may already exist)")?;
-        created.set(true);
-        out
-    };
+    if !ours.get() {
+        match s.open_mode(
+            dst,
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
+            0o600,
+            OpenType::File,
+        ) {
+            Ok(mut out) => {
+                ours.set(true);
+                transfer(&mut input, &mut out, done, total, cancelled, report)?;
+                return Ok(out.close()?);
+            }
+            Err(e) => {
+                // Usually this file's own partial upload. Carry on from its
+                // end, but only if it really is the start of `src`.
+                let stat = s.stat(dst).map_err(|_| e)?;
+                let size = stat.size.unwrap_or(0);
+                ensure!(
+                    stat.is_file() && size <= total && same_bytes(s, dst, &mut input, size)?,
+                    "A different file with this name is already on the server"
+                );
+                ours.set(true);
+                done.set(size);
+            }
+        }
+    }
+    // `done` counts only bytes the server acknowledged, so they are in the
+    // file; the file's size may include writes that never finished.
+    let at = done.get().min(s.stat(dst)?.size.unwrap_or(0));
+    let mut out = s.open_mode(dst, OpenFlags::WRITE, 0o600, OpenType::File)?;
+    out.seek(SeekFrom::Start(at))?;
+    input.seek(SeekFrom::Start(at))?;
+    done.set(at);
     transfer(&mut input, &mut out, done, total, cancelled, report)?;
     Ok(out.close()?)
+}
+/// Whether the first `size` bytes of remote `dst` are the first `size` bytes
+/// of `local`, judged by the first and last megabyte of them.
+fn same_bytes(s: &Sftp, dst: &Path, local: &mut fs::File, size: u64) -> Result<bool> {
+    const CHECK: u64 = 1 << 20;
+    let mut remote = s.open(dst)?;
+    for at in [0, size.saturating_sub(CHECK)] {
+        let len = CHECK.min(size - at) as usize;
+        let (mut a, mut b) = (vec![0; len], vec![0; len]);
+        remote.seek(SeekFrom::Start(at))?;
+        remote.read_exact(&mut a)?;
+        local.seek(SeekFrom::Start(at))?;
+        local.read_exact(&mut b)?;
+        if a != b {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 /// Downloads `src` into a temporary file beside `dst`, then moves it into
 /// place. A later call carries on with the same temporary file.
@@ -630,8 +650,18 @@ fn remove(s: &Sftp, path: &Path, dir: bool) -> Result<()> {
     Ok(s.rmdir(path)?)
 }
 
+/// Bytes a transfer keeps moving at once. libssh2 pipelines SFTP requests
+/// only within the buffer it is handed, then waits for the server to answer,
+/// so speed tops out near this much per round trip: 64 KB allows about
+/// 1 MB/s to a server 60 ms away. The SSH window (2 MB) caps it in practice.
+const IN_FLIGHT: usize = 4 << 20;
 /// Copies `input` to `out`, counting into `done` (which already holds what
 /// earlier tries copied) and reporting progress at most ten times a second.
+///
+/// Data waits in `buf[start..end]` until `out` takes it, and `out` is always
+/// handed all of it, so libssh2 keeps the link busy and gets back exactly the
+/// bytes it has not yet confirmed. For an upload, `done` therefore counts
+/// only bytes the server acknowledged.
 fn transfer(
     input: &mut impl Read,
     out: &mut impl Write,
@@ -640,25 +670,47 @@ fn transfer(
     cancelled: &AtomicBool,
     report: Report,
 ) -> io::Result<()> {
-    let mut buffer = [0u8; 65536];
-    let start = Instant::now();
-    let mut last = start;
+    let mut buf = vec![0u8; IN_FLIGHT];
+    let (mut start, mut end, mut eof) = (0, 0, false);
+    let began = Instant::now();
+    let mut last = began;
     let from = done.get();
     report(from, total.max(from), 0.0);
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::other("Transfer interrupted"));
         }
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            return out.flush();
+        // Make room once half the buffer is spent, so each byte is moved at
+        // most once rather than on every acknowledgement.
+        if start >= IN_FLIGHT / 2 {
+            buf.copy_within(start..end, 0);
+            (start, end) = (0, end - start);
         }
-        out.write_all(&buffer[..n])?;
+        if !eof && end < IN_FLIGHT {
+            match input.read(&mut buf[end..])? {
+                0 => eof = true,
+                n => end += n,
+            }
+        }
+        if start == end {
+            if eof {
+                return out.flush();
+            }
+            continue;
+        }
+        let n = out.write(&buf[start..end])?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        start += n;
+        if start == end {
+            (start, end) = (0, 0);
+        }
         done.set(done.get() + n as u64);
         let now = Instant::now();
         if now.duration_since(last) >= Duration::from_millis(100) {
             last = now;
-            let (done, secs) = (done.get(), now.duration_since(start).as_secs_f64());
+            let (done, secs) = (done.get(), now.duration_since(began).as_secs_f64());
             report(done, total.max(done), (done - from) as f64 / secs);
         }
     }

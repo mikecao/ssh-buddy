@@ -1024,25 +1024,42 @@ impl Buddy {
         root = root.child(tabs.child(button("+ Profile", c, |s, w, c| s.select(None, w, c))));
         if let Some(i) = self.active {
             let t = &self.tabs[i];
-            root = root.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .child(format!(
-                        "{}@{}:{}   ·   {}",
-                        t.profile.user, t.profile.host, t.profile.port, t.status
-                    ))
-                    .when(t.live.is_some(), |e| {
-                        e.child(button("Disconnect", c, move |s, _, _| {
-                            let t = &mut s.tabs[i];
-                            t.disconnect();
-                            t.status = "Disconnected".into()
-                        }))
-                    }),
-            );
+            // Connection status and Disconnect. Once the shell is up this is
+            // also the terminal's own header, so the two share one row.
+            let header = div()
+                .px_3()
+                .flex()
+                .justify_between()
+                .items_center()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .min_w_0()
+                        .when(t.online, |e| {
+                            e.child(div().text_color(rgb(MINT)).child("Terminal"))
+                        })
+                        .child(div().truncate().child(format!(
+                            "{}@{}:{}   ·   {}",
+                            t.profile.user, t.profile.host, t.profile.port, t.status
+                        ))),
+                )
+                .when(t.live.is_some(), |e| {
+                    e.child(button("Disconnect", c, move |s, _, _| {
+                        let t = &mut s.tabs[i];
+                        t.disconnect();
+                        t.status = "Disconnected".into()
+                    }))
+                })
+                .map(|e| {
+                    if t.online {
+                        e.py_1().bg(rgb(PANEL))
+                    } else {
+                        e.py_2()
+                    }
+                });
             if t.online {
                 let shell = t.live.as_ref().unwrap().terminal.clone();
                 let stack = || div().size_full().overflow_hidden().flex().flex_col();
@@ -1112,15 +1129,13 @@ impl Buddy {
                     div().flex_1().min_h_0().overflow_hidden().child(
                         v_resizable(("workspace", i))
                             .with_state(&t.workspace_split)
-                            .child(
-                                resizable_panel()
-                                    .child(stack().child(section("Terminal")).child(shell)),
-                            )
+                            .child(resizable_panel().child(stack().child(header).child(shell)))
                             .child(resizable_panel().size(height(1, 225.)).child(files))
                             .child(resizable_panel().size(height(2, 120.)).child(transfers)),
                     ),
                 );
             }
+            root = root.child(header);
             if t.live.is_some() {
                 return root;
             }
@@ -1218,10 +1233,7 @@ fn dark_title_bar(w: &Window) {
 }
 #[cfg(not(windows))]
 fn dark_title_bar(_: &Window) {}
-fn key(k: &Keystroke, c: &App) -> Option<Vec<u8>> {
-    if k.modifiers.control && k.modifiers.shift && k.key == "v" {
-        return c.read_from_clipboard()?.text().map(String::into_bytes);
-    }
+fn key(k: &Keystroke) -> Option<Vec<u8>> {
     if k.modifiers.control && k.key.len() == 1 {
         return Some(vec![k.key.as_bytes()[0].to_ascii_uppercase() & 31]);
     }
@@ -1247,6 +1259,7 @@ fn key(k: &Keystroke, c: &App) -> Option<Vec<u8>> {
 fn main() {
     Application::new().run(|c| {
         gpui_component::init(c);
+        terminal::init(c);
         Theme::change(ThemeMode::Dark, None, c);
         let theme = Theme::global_mut(c);
         theme.font_family = "JetBrains Mono".into();
