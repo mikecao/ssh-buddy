@@ -113,7 +113,7 @@ fn connect(p: &Profile, pass: &str) -> Result<Session> {
         }
     }
     let mut s = Session::new()?;
-    s.set_timeout(15000);
+    s.set_timeout(60_000);
     let socket = socket.context("Cannot reach server")?;
     socket.set_nodelay(true)?;
     s.set_tcp_stream(socket);
@@ -261,20 +261,99 @@ pub fn start(
         let _ = tx.send_blocking(Event::Closed(msg));
     });
 }
+/// Marks an error that originated on the local machine (local file I/O or
+/// destination validation) so retry logic never mistakes it for a dropped SSH
+/// connection.
+#[derive(Debug)]
+struct LocalError(anyhow::Error);
+impl std::fmt::Display for LocalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+impl std::error::Error for LocalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+fn local_err(e: impl Into<anyhow::Error>) -> anyhow::Error {
+    anyhow::Error::new(LocalError(e.into()))
+}
+/// Wraps a local `Read`/`Write` handle so non-`EINTR` errors are tagged as
+/// [`LocalError`] while preserving `ErrorKind::Interrupted` for retries.
+struct LocalIo<'a, T>(&'a mut T);
+impl<T: Read> Read for LocalIo<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|e| {
+            if e.kind() == io::ErrorKind::Interrupted {
+                e
+            } else {
+                io::Error::new(e.kind(), LocalError(e.into()))
+            }
+        })
+    }
+}
+impl<T: Write> Write for LocalIo<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf).map_err(|e| {
+            if e.kind() == io::ErrorKind::Interrupted {
+                e
+            } else {
+                io::Error::new(e.kind(), LocalError(e.into()))
+            }
+        })
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(|e| {
+            if e.kind() == io::ErrorKind::Interrupted {
+                e
+            } else {
+                io::Error::new(e.kind(), LocalError(e.into()))
+            }
+        })
+    }
+}
+
 /// libssh2 errors that mean the connection itself is gone, so reconnecting
-/// can help: socket send/recv/disconnect, timeouts, closed channel, bad socket.
-const CONNECTION_LOST: [i32; 7] = [-7, -9, -13, -26, -30, -43, -45];
+/// can help: socket send/recv/disconnect, timeouts, closed/failed channel,
+/// bad socket.
+const CONNECTION_LOST: [i32; 9] = [-7, -9, -13, -21, -26, -27, -30, -43, -45];
+/// SFTP subsystem codes for no connection / connection lost.
+const SFTP_CONNECTION_LOST: [i32; 2] = [6, 7];
 fn lost_code(e: &ssh2::Error) -> bool {
-    matches!(e.code(), ErrorCode::Session(n) if CONNECTION_LOST.contains(&n))
+    match e.code() {
+        ErrorCode::Session(n) => CONNECTION_LOST.contains(&n),
+        ErrorCode::SFTP(n) => SFTP_CONNECTION_LOST.contains(&n),
+    }
+}
+fn is_local_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<LocalError>())
 }
 fn connection_lost(e: &anyhow::Error) -> bool {
-    e.chain()
-        .any(|c| c.downcast_ref::<ssh2::Error>().is_some_and(lost_code))
+    if is_local_error(e) {
+        return false;
+    }
+    e.chain().any(|c| {
+        c.downcast_ref::<ssh2::Error>().is_some_and(lost_code)
+            || c.downcast_ref::<io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::UnexpectedEof
+                )
+            })
+    })
 }
 /// Whether `e` means `conn` is gone. File reads and writes turn libssh2
 /// errors into plain `io::Error`s and drop the code, so the session's own
-/// last error is checked too.
+/// last error is checked too — unless `e` originated locally.
 fn conn_lost(conn: &Result<Conn>, e: &anyhow::Error) -> bool {
+    if is_local_error(e) {
+        return false;
+    }
     match conn {
         Err(_) => true,
         Ok(c) => {
@@ -380,7 +459,9 @@ fn worker(
                 );
                 let _ = files.send_blocking(list.unwrap_or_else(|e| Event::Error(e.to_string())));
             }
-            other => job(other, &mut conn, p, pass, files, cancelled),
+            other => {
+                let _ = job(other, &mut conn, false, p, pass, files, cancelled);
+            }
         }
     }
 }
@@ -416,12 +497,15 @@ fn dispatch(
                     let needs_sftp = !matches!(cmd, Work::Delete { local: true, .. });
                     if !needs_sftp {
                         let mut none = Err(anyhow::anyhow!("Not connected"));
-                        return job(cmd, &mut none, &p, &pass, &files, &cancelled);
+                        let _ = job(cmd, &mut none, false, &p, &pass, &files, &cancelled);
+                        return;
                     }
                     let idle = pool.lock().unwrap().pop();
+                    let from_pool = idle.is_some();
                     let mut conn = idle.map(Ok).unwrap_or_else(|| open_sftp(&p, &pass));
-                    job(cmd, &mut conn, &p, &pass, &files, &cancelled);
-                    if let Ok(c) = conn
+                    let healthy = job(cmd, &mut conn, from_pool, &p, &pass, &files, &cancelled);
+                    if healthy
+                        && let Ok(c) = conn
                         && !cancelled.load(Ordering::Acquire)
                     {
                         let mut idle = pool.lock().unwrap();
@@ -444,15 +528,17 @@ fn dispatch(
         }
     }
 }
-/// Runs one transfer or delete and reports how it went.
+/// Runs one transfer or delete and reports how it went. Returns whether `conn`
+/// is healthy enough to return to the idle connection pool.
 fn job(
     cmd: Work,
     conn: &mut Result<Conn>,
+    from_pool: bool,
     p: &Profile,
     pass: &str,
     files: &async_channel::Sender<Event>,
     cancelled: &AtomicBool,
-) {
+) -> bool {
     match cmd {
         Work::List(..) => unreachable!("listings run on the browse worker"),
         Work::Copy {
@@ -462,26 +548,45 @@ fn job(
             dst,
         } => {
             let _ = files.send_blocking(Event::Job(id, "Transferring".into(), false));
-            // Bytes safely at the destination, whether the remote file holds
-            // this upload, and the download's temporary file: all survive a
-            // reconnect, so the next try carries on rather than starting over.
-            // A failed upload's partial file stays, so the next upload of the
-            // same file resumes it.
+            // Bytes safely at the destination, upload staging state, and the
+            // download's temporary file all survive a reconnect so the next try
+            // carries on rather than starting over.
             let done = Cell::new(0u64);
-            let ours = Cell::new(false);
+            let mut upload_state = UploadState::default();
             let mut tmp = None;
             let report = |done, total, rate| {
                 let _ = files.send_blocking(Event::Progress(id, done, total, rate));
             };
+            let mut stale_pool = from_pool;
             let (mut tries, mut resumed_at) = (0, 0);
             let res = loop {
                 let attempt = match conn {
-                    Ok(c) if upload => put(&c.sftp, &src, &dst, &ours, &done, cancelled, &report),
-                    Ok(c) => get(&c.sftp, &src, &dst, &mut tmp, &done, cancelled, &report),
+                    Ok(c) if upload => {
+                        let fs = SftpFs(c);
+                        put(
+                            &fs,
+                            &src,
+                            &dst,
+                            &mut upload_state,
+                            &done,
+                            cancelled,
+                            &report,
+                        )
+                    }
+                    Ok(c) => {
+                        let fs = SftpFs(c);
+                        get(&fs, &src, &dst, &mut tmp, &done, cancelled, &report)
+                    }
                     Err(e) => Err(anyhow::anyhow!("{e:#}")),
                 };
                 match attempt {
                     Err(e) if !cancelled.load(Ordering::Acquire) && conn_lost(conn, &e) => {
+                        if stale_pool && done.get() == 0 {
+                            stale_pool = false;
+                            *conn = open_sftp(p, pass);
+                            continue;
+                        }
+                        stale_pool = false;
                         if done.get() > resumed_at {
                             (tries, resumed_at) = (0, done.get());
                         }
@@ -505,12 +610,14 @@ fn job(
                     other => break other,
                 }
             };
+            let ok = res.is_ok();
             let _ = files.send_blocking(Event::Job(
                 id,
                 res.map(|_| "Complete".into())
                     .unwrap_or_else(|e| format!("Failed · {e:#}")),
                 true,
             ));
+            ok
         }
         Work::Delete {
             id,
@@ -529,88 +636,386 @@ fn job(
             } else {
                 with_sftp(conn, p, pass, || true, |s| remove(s, &path, dir))
             };
+            let ok = res.is_ok();
             let _ = files.send_blocking(Event::Job(
                 id,
                 res.map(|_| "Deleted".into())
                     .unwrap_or_else(|e| format!("Failed · {e:#}")),
                 true,
             ));
+            ok
         }
     }
 }
 type Report<'a> = &'a dyn Fn(u64, u64, f64);
-/// Uploads `src` to `dst`, carrying on from whatever part of it is already
-/// there: from an earlier try in this job, or a previous upload that broke
-/// off. `ours` is set once `dst` is known to hold the start of `src`.
+
+struct RemoteStat {
+    size: Option<u64>,
+    perm: Option<u32>,
+    is_dir: bool,
+    is_file: bool,
+}
+impl From<ssh2::FileStat> for RemoteStat {
+    fn from(s: ssh2::FileStat) -> Self {
+        Self {
+            size: s.size,
+            perm: s.perm,
+            is_dir: s.is_dir(),
+            is_file: s.is_file(),
+        }
+    }
+}
+
+trait RemoteFile: Read + Write + Seek {
+    fn stat(&mut self) -> Result<RemoteStat>;
+    fn close(self) -> Result<()>;
+}
+
+trait RemoteFs {
+    type File: RemoteFile;
+    fn open(&self, path: &Path) -> Result<Self::File>;
+    fn open_mode(&self, path: &Path, flags: OpenFlags, mode: i32) -> Result<Self::File>;
+    fn stat(&self, path: &Path) -> Result<RemoteStat>;
+    fn lstat(&self, path: &Path) -> Result<RemoteStat>;
+    fn rename(&self, src: &Path, dst: &Path) -> Result<()>;
+    fn unlink(&self, path: &Path) -> Result<()>;
+}
+
+struct SftpFs<'a>(&'a Conn);
+struct SftpFile<'a> {
+    file: ssh2::File,
+    session: &'a Session,
+}
+impl SftpFile<'_> {
+    /// Captures a libssh2 transport error before `ssh2::File::drop` can
+    /// overwrite `last_session_error` when closing the handle on unwind.
+    fn wrap_io(&self, err: io::Error) -> io::Error {
+        if let Some(ssh_err) = ssh2::Error::last_session_error(self.session)
+            && lost_code(&ssh_err)
+        {
+            return io::Error::new(err.kind(), ssh_err);
+        }
+        err
+    }
+}
+impl Read for SftpFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf).map_err(|e| self.wrap_io(e))
+    }
+}
+impl Write for SftpFile<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf).map_err(|e| self.wrap_io(e))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush().map_err(|e| self.wrap_io(e))
+    }
+}
+impl Seek for SftpFile<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+impl RemoteFile for SftpFile<'_> {
+    fn stat(&mut self) -> Result<RemoteStat> {
+        Ok(self.file.stat()?.into())
+    }
+    fn close(mut self) -> Result<()> {
+        Ok(self.file.close()?)
+    }
+}
+impl<'a> RemoteFs for SftpFs<'a> {
+    type File = SftpFile<'a>;
+    fn open(&self, path: &Path) -> Result<Self::File> {
+        Ok(SftpFile {
+            file: self.0.sftp.open(path)?,
+            session: &self.0.session,
+        })
+    }
+    fn open_mode(&self, path: &Path, flags: OpenFlags, mode: i32) -> Result<Self::File> {
+        Ok(SftpFile {
+            file: self.0.sftp.open_mode(path, flags, mode, OpenType::File)?,
+            session: &self.0.session,
+        })
+    }
+    fn stat(&self, path: &Path) -> Result<RemoteStat> {
+        Ok(self.0.sftp.stat(path)?.into())
+    }
+    fn lstat(&self, path: &Path) -> Result<RemoteStat> {
+        Ok(self.0.sftp.lstat(path)?.into())
+    }
+    fn rename(&self, src: &Path, dst: &Path) -> Result<()> {
+        Ok(self.0.sftp.rename(src, dst, None)?)
+    }
+    fn unlink(&self, path: &Path) -> Result<()> {
+        Ok(self.0.sftp.unlink(path)?)
+    }
+}
+
+#[derive(Default)]
+struct UploadState {
+    /// Staging file beside `dst` (`None` if writing directly to `dst`).
+    part: Option<PathBuf>,
+    /// True once `part` (or `dst`) has been created/validated for this upload.
+    ours: bool,
+}
+
+fn staging_path(dst: &Path) -> Option<PathBuf> {
+    let name = dst.file_name()?.to_string_lossy();
+    let part = format!(".{name}.ssh-buddy.part");
+    Some(match dst.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(part),
+        _ => PathBuf::from(part),
+    })
+}
+
+fn is_sftp_code(e: &anyhow::Error, code: i32) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<ssh2::Error>()
+            .is_some_and(|se| se.code() == ErrorCode::SFTP(code))
+    })
+}
+
+/// Moves `part` onto `dst`, falling back to `unlink` + `rename` when an SFTP v3
+/// server (like OpenSSH) refuses to overwrite an existing destination.
+fn replace_remote(s: &impl RemoteFs, part: &Path, dst: &Path) -> Result<()> {
+    match s.rename(part, dst) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if connection_lost(&first_err) {
+                return Err(first_err);
+            }
+            match s.lstat(dst) {
+                Ok(st) if !st.is_dir => {
+                    s.unlink(dst)?;
+                    s.rename(part, dst)?;
+                    Ok(())
+                }
+                _ => Err(first_err),
+            }
+        }
+    }
+}
+
+/// Uploads `src` to `dst` via a staging `.part` file so `dst` is never left
+/// half-written, resuming matching partial uploads and cleanly replacing any
+/// existing file at `dst`.
 fn put(
-    s: &Sftp,
+    s: &impl RemoteFs,
     src: &Path,
     dst: &Path,
-    ours: &Cell<bool>,
+    state: &mut UploadState,
     done: &Cell<u64>,
     cancelled: &AtomicBool,
     report: Report,
 ) -> Result<()> {
-    let mut input = fs::File::open(src)?;
-    let total = input.metadata()?.len();
-    if !ours.get() {
-        match s.open_mode(
-            dst,
-            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
-            0o600,
-            OpenType::File,
-        ) {
-            Ok(mut out) => {
-                ours.set(true);
-                transfer(&mut input, &mut out, done, total, cancelled, report)?;
-                return Ok(out.close()?);
+    let mut input = fs::File::open(src).map_err(local_err)?;
+    let total = input.metadata().map_err(local_err)?.len();
+    let existing = match s.stat(dst) {
+        Ok(st) => {
+            if st.is_dir {
+                bail!("A folder with this name already exists on the server");
             }
-            Err(e) => {
-                // Usually this file's own partial upload. Carry on from its
-                // end, but only if it really is the start of `src`.
-                let stat = s.stat(dst).map_err(|_| e)?;
-                let size = stat.size.unwrap_or(0);
-                ensure!(
-                    stat.is_file() && size <= total && same_bytes(s, dst, &mut input, size)?,
-                    "A different file with this name is already on the server"
-                );
-                ours.set(true);
+            Some(st)
+        }
+        Err(e) if connection_lost(&e) => return Err(e),
+        Err(_) => None,
+    };
+    let mode = existing
+        .as_ref()
+        .and_then(|st| st.perm)
+        .map(|p| (p & 0o7777) as i32)
+        .unwrap_or(0o644);
+
+    if !state.ours {
+        if let Some(part) = staging_path(dst) {
+            let resume_size = match s.stat(&part) {
+                Ok(st) if st.is_file => {
+                    let size = st.size.unwrap_or(0);
+                    if size > 0 && size < total && same_prefix(s, &part, &mut input, size)? {
+                        Some(size)
+                    } else {
+                        None
+                    }
+                }
+                Err(e) if connection_lost(&e) => return Err(e),
+                _ => None,
+            };
+            if let Some(size) = resume_size {
+                state.part = Some(part);
+                state.ours = true;
                 done.set(size);
+            } else {
+                match s.open_mode(
+                    &part,
+                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                    mode,
+                ) {
+                    Ok(mut out) => {
+                        state.part = Some(part.clone());
+                        state.ours = true;
+                        done.set(0);
+                        input.seek(SeekFrom::Start(0)).map_err(local_err)?;
+                        transfer(
+                            &mut LocalIo(&mut input),
+                            &mut out,
+                            done,
+                            total,
+                            cancelled,
+                            report,
+                        )?;
+                        out.close()?;
+                        replace_remote(s, &part, dst)?;
+                        return Ok(());
+                    }
+                    Err(e) if is_sftp_code(&e, 3) && existing.is_some() => {
+                        // Parent folder is not writable, but the existing file
+                        // itself may be: fall back to direct overwrite.
+                        let mut out =
+                            s.open_mode(dst, OpenFlags::WRITE | OpenFlags::TRUNCATE, mode)?;
+                        state.part = None;
+                        state.ours = true;
+                        done.set(0);
+                        input.seek(SeekFrom::Start(0)).map_err(local_err)?;
+                        transfer(
+                            &mut LocalIo(&mut input),
+                            &mut out,
+                            done,
+                            total,
+                            cancelled,
+                            report,
+                        )?;
+                        return out.close();
+                    }
+                    Err(e) => return Err(e),
+                }
             }
+        } else {
+            let mut out = s.open_mode(
+                dst,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                mode,
+            )?;
+            state.part = None;
+            state.ours = true;
+            done.set(0);
+            transfer(
+                &mut LocalIo(&mut input),
+                &mut out,
+                done,
+                total,
+                cancelled,
+                report,
+            )?;
+            return out.close();
         }
     }
-    // `done` counts only bytes the server acknowledged, so they are in the
-    // file; the file's size may include writes that never finished.
-    let at = done.get().min(s.stat(dst)?.size.unwrap_or(0));
-    let mut out = s.open_mode(dst, OpenFlags::WRITE, 0o600, OpenType::File)?;
+
+    // Resume path (after a reconnect or from an existing `.part` file).
+    let target = state.part.as_deref().unwrap_or(dst);
+    let remote_size = match s.stat(target) {
+        Ok(st) => st.size.unwrap_or(0),
+        Err(e)
+            if state.part.is_some()
+                && is_sftp_code(&e, 2)
+                && done.get() == total
+                && existing.as_ref().and_then(|st| st.size) == Some(total) =>
+        {
+            // A previous attempt finished renaming `part` into `dst` right
+            // before the connection dropped.
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let at = done.get().min(remote_size);
+    let mut out = s.open_mode(target, OpenFlags::WRITE, mode)?;
     out.seek(SeekFrom::Start(at))?;
-    input.seek(SeekFrom::Start(at))?;
+    input.seek(SeekFrom::Start(at)).map_err(local_err)?;
     done.set(at);
-    transfer(&mut input, &mut out, done, total, cancelled, report)?;
-    Ok(out.close()?)
+    transfer(
+        &mut LocalIo(&mut input),
+        &mut out,
+        done,
+        total,
+        cancelled,
+        report,
+    )?;
+    out.close()?;
+    if let Some(part) = &state.part {
+        replace_remote(s, part, dst)?;
+    }
+    Ok(())
 }
-/// Whether the first `size` bytes of remote `dst` are the first `size` bytes
-/// of `local`, judged by the first and last megabyte of them.
-fn same_bytes(s: &Sftp, dst: &Path, local: &mut fs::File, size: u64) -> Result<bool> {
-    const CHECK: u64 = 1 << 20;
-    let mut remote = s.open(dst)?;
-    for at in [0, size.saturating_sub(CHECK)] {
+
+/// Whether an existing `.part` file of length `size` (< `total`) matches the
+/// head, middle, and tail of `local[..size]`.
+fn same_prefix(s: &impl RemoteFs, part: &Path, local: &mut fs::File, size: u64) -> Result<bool> {
+    const CHECK: u64 = 64 << 10;
+    let mut remote = s.open(part)?;
+    let offsets = [
+        0,
+        (size / 2).saturating_sub(CHECK / 2),
+        size.saturating_sub(CHECK),
+    ];
+    let mut checked_up_to = 0u64;
+    for at in offsets {
+        if at < checked_up_to && at.saturating_add(CHECK) <= checked_up_to {
+            continue;
+        }
         let len = CHECK.min(size - at) as usize;
+        if len == 0 {
+            continue;
+        }
         let (mut a, mut b) = (vec![0; len], vec![0; len]);
         remote.seek(SeekFrom::Start(at))?;
         remote.read_exact(&mut a)?;
-        local.seek(SeekFrom::Start(at))?;
-        local.read_exact(&mut b)?;
+        local.seek(SeekFrom::Start(at)).map_err(local_err)?;
+        local.read_exact(&mut b).map_err(local_err)?;
         if a != b {
             return Ok(false);
         }
+        checked_up_to = at + len as u64;
     }
     Ok(true)
 }
-/// Downloads `src` into a temporary file beside `dst`, then moves it into
-/// place. A later call carries on with the same temporary file.
+
+/// Atomically replaces `dst` with `temp_path`, retrying briefly on Windows
+/// sharing violations (e.g. Explorer or antivirus scanning the freshly closed
+/// temporary file).
+fn persist_replace(mut temp_path: tempfile::TempPath, dst: &Path) -> Result<()> {
+    const RETRIES: usize = 10;
+    for attempt in 0..=RETRIES {
+        match temp_path.persist(dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let transient = err.error.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(err.error.raw_os_error(), Some(5 | 32));
+                if transient && attempt < RETRIES {
+                    temp_path = err.path;
+                    thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+                    continue;
+                }
+                return Err(err.error).with_context(|| {
+                    if transient {
+                        format!(
+                            "Cannot replace {} (it may be open in another program)",
+                            dst.display()
+                        )
+                    } else {
+                        format!("Cannot save {}", dst.display())
+                    }
+                });
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Downloads `src` into a temporary file beside `dst`, then atomically moves it
+/// into place (replacing any existing file at `dst`). A later call carries on
+/// with the same temporary file.
 fn get(
-    s: &Sftp,
+    s: &impl RemoteFs,
     src: &Path,
     dst: &Path,
     tmp: &mut Option<tempfile::NamedTempFile>,
@@ -618,19 +1023,38 @@ fn get(
     cancelled: &AtomicBool,
     report: Report,
 ) -> Result<()> {
+    if dst.is_dir() {
+        return Err(local_err(anyhow::anyhow!(
+            "A folder with this name already exists"
+        )));
+    }
     let mut input = s.open(src)?;
     let total = input.stat()?.size.unwrap_or(0);
     if tmp.is_none() {
-        let dir = dst.parent().context("Invalid destination")?;
-        *tmp = Some(tempfile::NamedTempFile::new_in(dir)?);
+        let dir = match dst.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        *tmp = Some(tempfile::NamedTempFile::new_in(dir).map_err(local_err)?);
     }
     let out = tmp.as_mut().expect("just created");
     let at = done.get();
-    out.as_file().set_len(at)?;
-    out.seek(SeekFrom::Start(at))?;
+    out.as_file().set_len(at).map_err(local_err)?;
+    out.seek(SeekFrom::Start(at)).map_err(local_err)?;
     input.seek(SeekFrom::Start(at))?;
-    transfer(&mut input, out, done, total, cancelled, report)?;
-    tmp.take().expect("just used").persist_noclobber(dst)?;
+    transfer(
+        &mut input,
+        &mut LocalIo(out),
+        done,
+        total,
+        cancelled,
+        report,
+    )?;
+    out.flush().map_err(local_err)?;
+    // Close our file handle before renaming so Windows does not collide with
+    // open handles or antivirus scanners during MoveFileExW.
+    let temp_path = tmp.take().expect("just used").into_temp_path();
+    persist_replace(temp_path, dst).map_err(local_err)?;
     Ok(())
 }
 
@@ -653,8 +1077,8 @@ fn remove(s: &Sftp, path: &Path, dir: bool) -> Result<()> {
 /// Bytes a transfer keeps moving at once. libssh2 pipelines SFTP requests
 /// only within the buffer it is handed, then waits for the server to answer,
 /// so speed tops out near this much per round trip: 64 KB allows about
-/// 1 MB/s to a server 60 ms away. The SSH window (2 MB) caps it in practice.
-const IN_FLIGHT: usize = 4 << 20;
+/// 1 MB/s to a server 60 ms away. Matches the 2 MB SSH channel window.
+const IN_FLIGHT: usize = 2 << 20;
 /// Copies `input` to `out`, counting into `done` (which already holds what
 /// earlier tries copied) and reporting progress at most ten times a second.
 ///
@@ -687,21 +1111,40 @@ fn transfer(
             (start, end) = (0, end - start);
         }
         if !eof && end < IN_FLIGHT {
-            match input.read(&mut buf[end..])? {
-                0 => eof = true,
-                n => end += n,
+            match input.read(&mut buf[end..]) {
+                Ok(0) => eof = true,
+                Ok(n) => end += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
         }
         if start == end {
             if eof {
-                return out.flush();
+                loop {
+                    match out.flush() {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                let current = done.get();
+                let secs = began.elapsed().as_secs_f64();
+                let rate = if secs > 0.0 {
+                    (current - from) as f64 / secs
+                } else {
+                    0.0
+                };
+                report(current, total.max(current), rate);
+                return Ok(());
             }
             continue;
         }
-        let n = out.write(&buf[start..end])?;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
+        let n = match out.write(&buf[start..end]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         start += n;
         if start == end {
             (start, end) = (0, 0);
@@ -710,8 +1153,606 @@ fn transfer(
         let now = Instant::now();
         if now.duration_since(last) >= Duration::from_millis(100) {
             last = now;
-            let (done, secs) = (done.get(), now.duration_since(began).as_secs_f64());
-            report(done, total.max(done), (done - from) as f64 / secs);
+            let current = done.get();
+            let secs = now.duration_since(began).as_secs_f64();
+            let rate = if secs > 0.0 {
+                (current - from) as f64 / secs
+            } else {
+                0.0
+            };
+            report(current, total.max(current), rate);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Local-directory fake SFTP server that enforces OpenSSH SFTP v3 semantics
+    /// (including `rename` failing if the destination already exists) and can
+    /// inject mid-transfer disconnects after a byte budget.
+    struct FakeSftp {
+        root: tempfile::TempDir,
+        fail_after: Option<Arc<AtomicUsize>>,
+        openssh_v3_rename: bool,
+    }
+
+    impl FakeSftp {
+        fn new() -> Self {
+            Self {
+                root: tempfile::tempdir().unwrap(),
+                fail_after: None,
+                openssh_v3_rename: true,
+            }
+        }
+        fn with_disconnect_after(mut self, bytes: usize) -> Self {
+            self.fail_after = Some(Arc::new(AtomicUsize::new(bytes)));
+            self
+        }
+        fn resolve(&self, path: &Path) -> PathBuf {
+            let rel = path.strip_prefix("/").unwrap_or(path);
+            self.root.path().join(rel)
+        }
+        fn write_remote(&self, path: &Path, data: &[u8]) {
+            let full = self.resolve(path);
+            if let Some(p) = full.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(full, data).unwrap();
+        }
+        fn read_remote(&self, path: &Path) -> Vec<u8> {
+            fs::read(self.resolve(path)).unwrap()
+        }
+        fn exists_remote(&self, path: &Path) -> bool {
+            self.resolve(path).exists()
+        }
+    }
+
+    struct FakeFile {
+        file: fs::File,
+        fail_after: Option<Arc<AtomicUsize>>,
+    }
+    impl FakeFile {
+        fn consume(&self, n: usize) -> io::Result<()> {
+            if let Some(budget) = &self.fail_after {
+                let prev = budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |b| {
+                    Some(b.saturating_sub(n))
+                });
+                if prev.unwrap_or(0) <= n {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        ssh2::Error::from_errno(ErrorCode::Session(-43)),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+    impl Read for FakeFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let cap = if let Some(budget) = &self.fail_after {
+                let rem = budget.load(Ordering::Acquire);
+                if rem == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        ssh2::Error::from_errno(ErrorCode::Session(-43)),
+                    ));
+                }
+                buf.len().min(rem)
+            } else {
+                buf.len()
+            };
+            let n = self.file.read(&mut buf[..cap])?;
+            if n > 0 {
+                let _ = self.consume(n);
+            }
+            Ok(n)
+        }
+    }
+    impl Write for FakeFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let cap = if let Some(budget) = &self.fail_after {
+                let rem = budget.load(Ordering::Acquire);
+                if rem == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        ssh2::Error::from_errno(ErrorCode::Session(-7)),
+                    ));
+                }
+                buf.len().min(rem)
+            } else {
+                buf.len()
+            };
+            let n = self.file.write(&buf[..cap])?;
+            if n > 0 {
+                let _ = self.consume(n);
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+    impl Seek for FakeFile {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+    impl RemoteFile for FakeFile {
+        fn stat(&mut self) -> Result<RemoteStat> {
+            let m = self.file.metadata()?;
+            Ok(RemoteStat {
+                size: Some(m.len()),
+                perm: Some(0o644),
+                is_dir: m.is_dir(),
+                is_file: m.is_file(),
+            })
+        }
+        fn close(mut self) -> Result<()> {
+            self.file.flush()?;
+            Ok(())
+        }
+    }
+
+    impl RemoteFs for FakeSftp {
+        type File = FakeFile;
+        fn open(&self, path: &Path) -> Result<Self::File> {
+            Ok(FakeFile {
+                file: fs::File::open(self.resolve(path))?,
+                fail_after: self.fail_after.clone(),
+            })
+        }
+        fn open_mode(&self, path: &Path, flags: OpenFlags, _mode: i32) -> Result<Self::File> {
+            let full = self.resolve(path);
+            let mut opts = fs::OpenOptions::new();
+            opts.read(flags.contains(OpenFlags::READ));
+            opts.write(flags.contains(OpenFlags::WRITE));
+            opts.truncate(flags.contains(OpenFlags::TRUNCATE));
+            if flags.contains(OpenFlags::CREATE) && flags.contains(OpenFlags::EXCLUSIVE) {
+                opts.create_new(true);
+            } else if flags.contains(OpenFlags::CREATE) {
+                opts.create(true);
+            }
+            let file = opts.open(&full).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    anyhow::Error::new(ssh2::Error::from_errno(ErrorCode::SFTP(11)))
+                } else {
+                    anyhow::Error::from(e)
+                }
+            })?;
+            Ok(FakeFile {
+                file,
+                fail_after: self.fail_after.clone(),
+            })
+        }
+        fn stat(&self, path: &Path) -> Result<RemoteStat> {
+            let m = fs::metadata(self.resolve(path)).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    anyhow::Error::new(ssh2::Error::from_errno(ErrorCode::SFTP(2)))
+                } else {
+                    anyhow::Error::from(e)
+                }
+            })?;
+            Ok(RemoteStat {
+                size: Some(m.len()),
+                perm: Some(0o644),
+                is_dir: m.is_dir(),
+                is_file: m.is_file(),
+            })
+        }
+        fn lstat(&self, path: &Path) -> Result<RemoteStat> {
+            let m = fs::symlink_metadata(self.resolve(path)).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    anyhow::Error::new(ssh2::Error::from_errno(ErrorCode::SFTP(2)))
+                } else {
+                    anyhow::Error::from(e)
+                }
+            })?;
+            Ok(RemoteStat {
+                size: Some(m.len()),
+                perm: Some(0o644),
+                is_dir: m.is_dir(),
+                is_file: m.is_file(),
+            })
+        }
+        fn rename(&self, src: &Path, dst: &Path) -> Result<()> {
+            let s = self.resolve(src);
+            let d = self.resolve(dst);
+            if self.openssh_v3_rename && d.exists() {
+                return Err(anyhow::Error::new(ssh2::Error::from_errno(
+                    ErrorCode::SFTP(4),
+                )));
+            }
+            fs::rename(s, d)?;
+            Ok(())
+        }
+        fn unlink(&self, path: &Path) -> Result<()> {
+            fs::remove_file(self.resolve(path))?;
+            Ok(())
+        }
+    }
+
+    fn noop_report(_: u64, _: u64, _: f64) {}
+
+    #[test]
+    fn download_overwrites_existing_file() {
+        let sftp = FakeSftp::new();
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_path = Path::new("/data.sql");
+        let local_path = local_dir.path().join("data.sql");
+
+        sftp.write_remote(remote_path, b"SELECT 2; -- fresh dump");
+        fs::write(&local_path, b"SELECT 1; -- old dump").unwrap();
+
+        let mut tmp = None;
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+        get(
+            &sftp,
+            remote_path,
+            &local_path,
+            &mut tmp,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .expect("re-downloading over an existing file should succeed");
+
+        assert_eq!(fs::read(&local_path).unwrap(), b"SELECT 2; -- fresh dump");
+        assert!(tmp.is_none());
+    }
+
+    #[test]
+    fn download_fresh_and_zero_byte_files() {
+        let sftp = FakeSftp::new();
+        let local_dir = tempfile::tempdir().unwrap();
+
+        for (name, content) in [("empty.txt", &b""[..]), ("hello.txt", &b"hello world"[..])] {
+            let remote_path = PathBuf::from(format!("/{name}"));
+            let local_path = local_dir.path().join(name);
+            sftp.write_remote(&remote_path, content);
+
+            let mut tmp = None;
+            let done = Cell::new(0);
+            let cancelled = AtomicBool::new(false);
+            get(
+                &sftp,
+                &remote_path,
+                &local_path,
+                &mut tmp,
+                &done,
+                &cancelled,
+                &noop_report,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&local_path).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn download_rejects_existing_directory_as_local_error() {
+        let sftp = FakeSftp::new();
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_path = Path::new("/clash");
+        let local_path = local_dir.path().join("clash");
+
+        sftp.write_remote(remote_path, b"file data");
+        fs::create_dir(&local_path).unwrap();
+
+        let mut tmp = None;
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+        let err = get(
+            &sftp,
+            remote_path,
+            &local_path,
+            &mut tmp,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .unwrap_err();
+        assert!(is_local_error(&err));
+        assert!(!connection_lost(&err));
+    }
+
+    #[test]
+    fn download_resumes_after_disconnect_and_preserves_existing_file_until_complete() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_path = Path::new("/data.sql");
+        let local_path = local_dir.path().join("data.sql");
+        let payload: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+
+        fs::write(&local_path, b"previous good file").unwrap();
+
+        let flaky = FakeSftp::new().with_disconnect_after(32_000);
+        flaky.write_remote(remote_path, &payload);
+
+        let mut tmp = None;
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+
+        let err = get(
+            &flaky,
+            remote_path,
+            &local_path,
+            &mut tmp,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .unwrap_err();
+        assert!(connection_lost(&err));
+        assert_eq!(done.get(), 32_000);
+        // Existing destination file must remain untouched while incomplete.
+        assert_eq!(fs::read(&local_path).unwrap(), b"previous good file");
+
+        // Reconnected session completes the download from byte 32_000.
+        let fresh = FakeSftp::new();
+        fresh.write_remote(remote_path, &payload);
+        get(
+            &fresh,
+            remote_path,
+            &local_path,
+            &mut tmp,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&local_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn upload_overwrites_existing_file_with_different_and_smaller_content() {
+        let sftp = FakeSftp::new();
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_path = local_dir.path().join("data.sql");
+        let remote_path = Path::new("/data.sql");
+
+        sftp.write_remote(
+            remote_path,
+            b"very long old server contents that should be replaced",
+        );
+        fs::write(&local_path, b"short new").unwrap();
+
+        let mut state = UploadState::default();
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+        put(
+            &sftp,
+            &local_path,
+            remote_path,
+            &mut state,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .expect("uploading over an existing remote file should succeed");
+
+        assert_eq!(sftp.read_remote(remote_path), b"short new");
+        assert!(!sftp.exists_remote(&staging_path(remote_path).unwrap()));
+    }
+
+    #[test]
+    fn upload_overwrites_same_size_file_with_middle_modification() {
+        let sftp = FakeSftp::new();
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_path = local_dir.path().join("big.bin");
+        let remote_path = Path::new("/big.bin");
+
+        let old = vec![b'A'; 3 << 20];
+        let mut fresh = old.clone();
+        fresh[1_500_000] = b'Z';
+
+        sftp.write_remote(remote_path, &old);
+        fs::write(&local_path, &fresh).unwrap();
+
+        let mut state = UploadState::default();
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+        put(
+            &sftp,
+            &local_path,
+            remote_path,
+            &mut state,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .expect("upload should succeed");
+
+        assert_eq!(sftp.read_remote(remote_path)[1_500_000], b'Z');
+        assert!(!sftp.exists_remote(&staging_path(remote_path).unwrap()));
+    }
+
+    #[test]
+    fn upload_resumes_from_matching_partial_and_restarts_on_stale_partial() {
+        let sftp = FakeSftp::new();
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_path = local_dir.path().join("archive.bin");
+        let remote_path = Path::new("/archive.bin");
+        let part_path = staging_path(remote_path).unwrap();
+
+        let payload: Vec<u8> = (0..200_000).map(|i| (i % 239) as u8).collect();
+        fs::write(&local_path, &payload).unwrap();
+
+        // Matching partial file should resume from its size.
+        sftp.write_remote(&part_path, &payload[..90_000]);
+        let mut state = UploadState::default();
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+        put(
+            &sftp,
+            &local_path,
+            remote_path,
+            &mut state,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .unwrap();
+        assert_eq!(sftp.read_remote(remote_path), payload);
+        assert!(!sftp.exists_remote(&part_path));
+
+        // Stale mismatched partial file should cleanly restart instead of erroring.
+        sftp.write_remote(&part_path, &vec![0xFF; 90_000]);
+        let mut state = UploadState::default();
+        let done = Cell::new(0);
+        put(
+            &sftp,
+            &local_path,
+            remote_path,
+            &mut state,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .unwrap();
+        assert_eq!(sftp.read_remote(remote_path), payload);
+        assert!(!sftp.exists_remote(&part_path));
+    }
+
+    #[test]
+    fn upload_resumes_after_mid_transfer_disconnect() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_path = local_dir.path().join("upload.bin");
+        let remote_path = Path::new("/upload.bin");
+        let payload: Vec<u8> = (0..120_000).map(|i| (i % 199) as u8).collect();
+        fs::write(&local_path, &payload).unwrap();
+
+        let sftp = FakeSftp::new().with_disconnect_after(40_000);
+        sftp.write_remote(remote_path, b"old remote file");
+
+        let mut state = UploadState::default();
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+
+        let err = put(
+            &sftp,
+            &local_path,
+            remote_path,
+            &mut state,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .unwrap_err();
+        assert!(connection_lost(&err));
+        assert_eq!(done.get(), 40_000);
+        // Existing remote file is still intact while upload is incomplete.
+        assert_eq!(sftp.read_remote(remote_path), b"old remote file");
+
+        // Clear disconnect budget to simulate a fresh reconnected session on the same server.
+        let resumed = FakeSftp {
+            root: sftp.root,
+            fail_after: None,
+            openssh_v3_rename: true,
+        };
+        put(
+            &resumed,
+            &local_path,
+            remote_path,
+            &mut state,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .unwrap();
+        assert_eq!(resumed.read_remote(remote_path), payload);
+        assert!(!resumed.exists_remote(&staging_path(remote_path).unwrap()));
+    }
+
+    #[test]
+    fn upload_rejects_existing_remote_directory() {
+        let sftp = FakeSftp::new();
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_path = local_dir.path().join("folder");
+        let remote_path = Path::new("/folder");
+
+        fs::write(&local_path, b"not a folder").unwrap();
+        fs::create_dir(sftp.resolve(remote_path)).unwrap();
+
+        let mut state = UploadState::default();
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+        let err = put(
+            &sftp,
+            &local_path,
+            remote_path,
+            &mut state,
+            &done,
+            &cancelled,
+            &noop_report,
+        )
+        .unwrap_err();
+        assert!(!connection_lost(&err));
+        assert!(err.to_string().contains("folder"));
+    }
+
+    #[test]
+    fn transfer_retries_eintr() {
+        struct FlakyReader {
+            data: Vec<u8>,
+            pos: usize,
+            interrupted: bool,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(buf.len()).min(13);
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        struct FlakyWriter {
+            out: Vec<u8>,
+            interrupted: bool,
+        }
+        impl Write for FlakyWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+                }
+                let n = buf.len().min(7);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload = b"hello world from ssh-buddy transfer test!".to_vec();
+        let mut r = FlakyReader {
+            data: payload.clone(),
+            pos: 0,
+            interrupted: false,
+        };
+        let mut w = FlakyWriter {
+            out: vec![],
+            interrupted: false,
+        };
+        let done = Cell::new(0);
+        let cancelled = AtomicBool::new(false);
+        transfer(
+            &mut r,
+            &mut w,
+            &done,
+            payload.len() as u64,
+            &cancelled,
+            &noop_report,
+        )
+        .expect("EINTR should be retried");
+        assert_eq!(w.out, payload);
+        assert_eq!(done.get(), payload.len() as u64);
     }
 }

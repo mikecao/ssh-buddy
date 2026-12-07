@@ -59,6 +59,7 @@ fn tone_button<T: 'static>(
     let label = label.into();
     div()
         .id(label.clone())
+        .flex_shrink_0()
         .px_3()
         .py_1()
         .rounded_sm()
@@ -158,25 +159,32 @@ struct Tab {
     branches: [HashMap<PathBuf, Vec<Entry>>; 2],
     selection: [Option<PathBuf>; 2],
     jobs: Vec<Job>,
+    next_job_id: usize,
 
     /// Owned by the tab so sizes survive switching tabs and reconnecting.
     workspace_split: Entity<ResizableState>,
     files_split: Entity<ResizableState>,
 }
 struct Job {
+    id: usize,
     title: String,
     state: String,
+    /// Destination `(upload, dst)` while a transfer is in flight, used to
+    /// prevent two concurrent jobs from racing on the same target file.
+    target: Option<(bool, PathBuf)>,
     /// Still in progress on the server.
     running: bool,
     /// Bytes copied, total bytes and average bytes per second while running.
     progress: Option<(u64, u64, f64)>,
 }
 impl Job {
-    fn new(title: String, sent: bool) -> Self {
+    fn new(id: usize, title: String, target: Option<(bool, PathBuf)>, sent: bool) -> Self {
         let state = if sent { "Starting" } else { "Disconnected" };
         Self {
+            id,
             title,
             state: state.into(),
+            target,
             running: sent,
             progress: None,
         }
@@ -208,8 +216,8 @@ fn duration(secs: u64) -> String {
 fn progress_text(done: u64, total: u64, rate: f64) -> String {
     let pct = if total == 0 { 100 } else { done * 100 / total };
     let mut text = format!("{pct}%  ·  {} of {}", human_size(done), human_size(total));
-    if rate > 0. {
-        let left = (total - done) as f64 / rate;
+    if rate.is_finite() && rate > 0. {
+        let left = total.saturating_sub(done) as f64 / rate;
         text += &format!(
             "  ·  {}/s  ·  {} left",
             human_size(rate as u64),
@@ -249,6 +257,7 @@ impl Tab {
             branches: Default::default(),
             selection: Default::default(),
             jobs: vec![],
+            next_job_id: 0,
             workspace_split,
             files_split,
         };
@@ -300,7 +309,15 @@ impl Tab {
         let Some(l) = &self.live else { return };
         let Some(name) = src.file_name() else { return };
         let dst = folder.join(name);
-        let id = self.jobs.len();
+        if self
+            .jobs
+            .iter()
+            .any(|j| j.running && j.target.as_ref() == Some(&(local, dst.clone())))
+        {
+            return;
+        }
+        let id = self.next_job_id;
+        self.next_job_id += 1;
         let title = format!(
             "{}  {}",
             if local { "Upload" } else { "Download" },
@@ -312,10 +329,10 @@ impl Tab {
                 id,
                 upload: local,
                 src,
-                dst,
+                dst: dst.clone(),
             })
             .is_ok();
-        self.jobs.push(Job::new(title, ok));
+        self.jobs.push(Job::new(id, title, Some((local, dst)), ok));
     }
     /// What deleting the selection on one side would remove, for the
     /// confirmation dialog. None if nothing is selected.
@@ -360,7 +377,8 @@ impl Tab {
         } = d;
         let Some(l) = &self.live else { return };
         let side = local as usize;
-        let id = self.jobs.len();
+        let id = self.next_job_id;
+        self.next_job_id += 1;
         let ok = l
             .files
             .send(Work::Delete {
@@ -370,12 +388,19 @@ impl Tab {
                 dir,
             })
             .is_ok();
-        self.jobs
-            .push(Job::new(format!("Delete  {}", basename(&path)), ok));
+        self.jobs.push(Job::new(
+            id,
+            format!("Delete  {}", basename(&path)),
+            None,
+            ok,
+        ));
         if self.selection[side].as_ref() == Some(&path) {
             self.selection[side] = None;
         }
         self.branches[side].retain(|p, _| !p.starts_with(&path));
+    }
+    fn clear_completed(&mut self) {
+        self.jobs.retain(|job| job.running);
     }
     fn disconnect(&mut self) {
         self.live = None;
@@ -429,20 +454,23 @@ impl Tab {
                 self.remote_rows = rows
             }
             Event::Progress(id, done, total, rate) => {
-                if let Some(job) = self.jobs.get_mut(id) {
+                if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                     job.progress = Some((done, total, rate))
                 }
             }
             Event::Job(id, s, done) => {
-                let job = &mut self.jobs[id];
-                job.state = s;
-                if done {
-                    job.running = false;
-                    if let Some((_, total, _)) = job.progress.take()
-                        && job.state == "Complete"
-                    {
-                        job.state = format!("Complete  ·  {}", human_size(total));
+                if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                    job.state = s;
+                    if done {
+                        job.running = false;
+                        if let Some((_, total, _)) = job.progress.take()
+                            && job.state == "Complete"
+                        {
+                            job.state = format!("Complete  ·  {}", human_size(total));
+                        }
                     }
+                }
+                if done {
                     self.browse(true, self.local.clone());
                     self.browse(false, self.remote.clone());
                 }
@@ -850,37 +878,48 @@ impl Buddy {
                     cx.notify()
                 }))
             })
-            .child(section(side))
             .child(
                 div()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(PANEL))
                     .flex()
+                    .justify_between()
                     .items_center()
-                    .gap_1()
-                    .p_1()
-                    .child(button("↑", c, move |s, w, c| {
-                        s.browse_folder(i, local, parent.clone(), w, c)
-                    }))
-                    .child(button("Refresh", c, move |s, _, _| {
-                        s.tabs[i].browse(local, current.clone())
-                    }))
-                    .when(local, |el| {
-                        el.child(button("Folder…", c, move |s, w, c| {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                s.browse_folder(i, true, p, w, c)
-                            }
-                        }))
-                    })
+                    .gap_2()
+                    .child(div().min_w_0().truncate().text_color(rgb(MINT)).child(side))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_1()
-                            .truncate()
-                            .child(path.display().to_string()),
-                    )
-                    .child(button("Delete", c, move |s, w, c| {
-                        s.ask_delete_file(i, local, w, c)
-                    })),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(button("↑", c, move |s, w, c| {
+                                s.browse_folder(i, local, parent.clone(), w, c)
+                            }))
+                            .child(button("Refresh", c, move |s, _, _| {
+                                s.tabs[i].browse(local, current.clone())
+                            }))
+                            .when(local, |el| {
+                                el.child(button("Folder…", c, move |s, w, c| {
+                                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                        s.browse_folder(i, true, p, w, c)
+                                    }
+                                }))
+                            })
+                            .child(button("Delete", c, move |s, w, c| {
+                                s.ask_delete_file(i, local, w, c)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .truncate()
+                    .child(path.display().to_string()),
             )
             .child(div().id("entries").flex_1().overflow_y_scroll().children(
                 tree.into_iter().enumerate().map(|(n, (depth, e))| {
@@ -1002,8 +1041,7 @@ impl Buddy {
             .items_center()
             .gap_2()
             .p_2()
-            .bg(rgb(PANEL))
-            .child(div().px_2().text_color(rgb(MINT)).child("ssh-buddy"));
+            .bg(rgb(PANEL));
         for (i, t) in self.tabs.iter().enumerate() {
             tabs = tabs.child(
                 div()
@@ -1077,16 +1115,40 @@ impl Buddy {
                 let height =
                     |ix: usize, default: f32| px(*layout.workspace.get(ix).unwrap_or(&default));
                 let transfers = stack()
-                    .child(section(format!("Transfers   {}", t.jobs.len())))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(PANEL))
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_color(rgb(MINT))
+                                    .child(format!("Transfers   {}", t.jobs.len())),
+                            )
+                            .child(button("Clear completed", c, move |s, _, _| {
+                                s.tabs[i].clear_completed();
+                            })),
+                    )
                     .child(
                         div()
                             .id("jobs")
                             .overflow_y_scroll()
                             .p_2()
                             .children(t.jobs.iter().rev().map(|job| {
-                                let detail = match job.progress {
-                                    Some((done, total, rate)) => progress_text(done, total, rate),
-                                    None => job.state.clone(),
+                                let detail = if job.running && job.state.starts_with("Reconnecting")
+                                {
+                                    job.state.clone()
+                                } else {
+                                    match job.progress {
+                                        Some((done, total, rate)) => {
+                                            progress_text(done, total, rate)
+                                        }
+                                        None => job.state.clone(),
+                                    }
                                 };
                                 div()
                                     .flex()
