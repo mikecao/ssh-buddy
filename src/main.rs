@@ -8,7 +8,6 @@ use gpui_component::resizable::{
 };
 use gpui_component::{
     Root, Theme, ThemeMode, WindowExt,
-    button::ButtonVariant,
     dialog::DialogButtonProps,
     input::{Input, InputState},
     notification::Notification,
@@ -39,8 +38,6 @@ enum Tone {
     Normal,
     /// The main action of a group.
     Primary,
-    /// Destroys something.
-    Danger,
 }
 fn button<T: 'static>(
     label: impl Into<SharedString>,
@@ -58,7 +55,6 @@ fn tone_button<T: 'static>(
     let (bg, hover, fg) = match tone {
         Tone::Normal => (0x27333b, 0x344650, 0xd2dbe1),
         Tone::Primary => (MINT, 0xa8e8d3, BG),
-        Tone::Danger => (0x4a252b, 0x6a2f37, 0xf2c4ca),
     };
     let label = label.into();
     div()
@@ -577,11 +573,7 @@ impl Buddy {
                 .title("Delete profile?")
                 .child(body.clone())
                 .confirm()
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("Delete profile")
-                        .ok_variant(ButtonVariant::Danger),
-                )
+                .button_props(DialogButtonProps::default().ok_text("Delete profile"))
                 .on_ok(move |_, w, cx| {
                     let _ = this.update(cx, |s, c| s.delete_profile(i, &name, w, c));
                     true
@@ -625,11 +617,7 @@ impl Buddy {
                 .title(d.title.clone())
                 .child(div().max_w_full().child(d.body.clone()))
                 .confirm()
-                .button_props(
-                    DialogButtonProps::default()
-                        .ok_text("Delete permanently")
-                        .ok_variant(ButtonVariant::Danger),
-                )
+                .button_props(DialogButtonProps::default().ok_text("Delete permanently"))
                 .on_ok(move |_, _, cx| {
                     let d = d.clone();
                     let _ = this.update(cx, |s, c| {
@@ -890,7 +878,7 @@ impl Buddy {
                             .truncate()
                             .child(path.display().to_string()),
                     )
-                    .child(tone_button(Tone::Danger, "Delete", c, move |s, w, c| {
+                    .child(button("Delete", c, move |s, w, c| {
                         s.ask_delete_file(i, local, w, c)
                     })),
             )
@@ -1181,9 +1169,7 @@ impl Buddy {
             .gap_2()
             .pt_2()
             .when(self.active.is_some(), |el| {
-                el.child(tone_button(Tone::Danger, "Delete profile", c, |s, w, c| {
-                    s.delete(w, c)
-                }))
+                el.child(button("Delete profile", c, |s, w, c| s.delete(w, c)))
             })
             .child(div().flex_1())
             .child(button("Save", c, |s, w, c| s.save(false, w, c)))

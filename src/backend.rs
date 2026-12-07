@@ -4,8 +4,9 @@ use ssh2::{
     CheckResult, ErrorCode, HashType, KnownHostFileKind, OpenFlags, OpenType, Session, Sftp,
 };
 use std::{
+    cell::Cell,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
@@ -263,13 +264,29 @@ pub fn start(
 /// libssh2 errors that mean the connection itself is gone, so reconnecting
 /// can help: socket send/recv/disconnect, timeouts, closed channel, bad socket.
 const CONNECTION_LOST: [i32; 7] = [-7, -9, -13, -26, -30, -43, -45];
-fn connection_lost(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| {
-        c.downcast_ref::<ssh2::Error>().is_some_and(
-            |e| matches!(e.code(), ErrorCode::Session(n) if CONNECTION_LOST.contains(&n)),
-        )
-    })
+fn lost_code(e: &ssh2::Error) -> bool {
+    matches!(e.code(), ErrorCode::Session(n) if CONNECTION_LOST.contains(&n))
 }
+fn connection_lost(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<ssh2::Error>().is_some_and(lost_code))
+}
+/// Whether `e` means `conn` is gone. File reads and writes turn libssh2
+/// errors into plain `io::Error`s and drop the code, so the session's own
+/// last error is checked too.
+fn conn_lost(conn: &Result<Conn>, e: &anyhow::Error) -> bool {
+    match conn {
+        Err(_) => true,
+        Ok(c) => {
+            connection_lost(e)
+                || ssh2::Error::last_session_error(&c.session).is_some_and(|e| lost_code(&e))
+        }
+    }
+}
+/// A transfer whose connection dies reconnects and carries on from the last
+/// byte that safely arrived. It gives up after this many tries in a row
+/// that move no data.
+const RESUMES: u32 = 5;
 /// Idle sessions send a keepalive this often, so servers, routers and
 /// firewalls do not drop them between operations.
 const KEEPALIVE_SECS: u32 = 15;
@@ -445,21 +462,60 @@ fn job(
             dst,
         } => {
             let _ = files.send_blocking(Event::Job(id, "Transferring".into(), false));
-            // Retry only if no data moved: a half-written upload is not
-            // something to silently start over.
-            let moved = std::cell::Cell::new(0u64);
-            let res = with_sftp(
-                conn,
-                p,
-                pass,
-                || moved.get() == 0,
-                |s| {
-                    copy(s, upload, &src, &dst, cancelled, &|done, total, rate| {
-                        moved.set(done);
-                        let _ = files.send_blocking(Event::Progress(id, done, total, rate));
-                    })
-                },
-            );
+            // Bytes safely at the destination, whether this job created the
+            // remote file, and the download's temporary file: all survive a
+            // reconnect, so the next try carries on rather than starting over.
+            let done = Cell::new(0u64);
+            let created = Cell::new(false);
+            let mut tmp = None;
+            let report = |done, total, rate| {
+                let _ = files.send_blocking(Event::Progress(id, done, total, rate));
+            };
+            let (mut tries, mut resumed_at) = (0, 0);
+            let res = loop {
+                let attempt = match conn {
+                    Ok(c) if upload => {
+                        put(&c.sftp, &src, &dst, &created, &done, cancelled, &report)
+                    }
+                    Ok(c) => get(&c.sftp, &src, &dst, &mut tmp, &done, cancelled, &report),
+                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                };
+                match attempt {
+                    Err(e) if !cancelled.load(Ordering::Acquire) && conn_lost(conn, &e) => {
+                        if done.get() > resumed_at {
+                            (tries, resumed_at) = (0, done.get());
+                        }
+                        if tries == RESUMES {
+                            break Err(e.context("Connection lost"));
+                        }
+                        tries += 1;
+                        let _ = files.send_blocking(Event::Job(
+                            id,
+                            format!("Reconnecting ({tries}/{RESUMES}) · {e}"),
+                            false,
+                        ));
+                        *conn = Err(anyhow::anyhow!("Connection lost"));
+                        thread::sleep(Duration::from_secs(1 << (tries - 1)));
+                        *conn = open_sftp(p, pass);
+                        if conn.is_ok() {
+                            let _ =
+                                files.send_blocking(Event::Job(id, "Transferring".into(), false));
+                        }
+                    }
+                    other => break other,
+                }
+            };
+            // Never leave half an upload behind. Only a file this job created
+            // is removed, and on a fresh connection if the old one is dead.
+            if res.is_err() && created.get() {
+                let _ = with_sftp(
+                    conn,
+                    p,
+                    pass,
+                    || !cancelled.load(Ordering::Acquire),
+                    |s| Ok(s.unlink(&dst)?),
+                );
+            }
             let _ = files.send_blocking(Event::Job(
                 id,
                 res.map(|_| "Complete".into())
@@ -494,18 +550,30 @@ fn job(
     }
 }
 type Report<'a> = &'a dyn Fn(u64, u64, f64);
-fn copy(
+/// Uploads `src` to `dst`. Once this job has created `dst`, a later call
+/// carries on from where the last one stopped.
+fn put(
     s: &Sftp,
-    upload: bool,
     src: &Path,
     dst: &Path,
+    created: &Cell<bool>,
+    done: &Cell<u64>,
     cancelled: &AtomicBool,
     report: Report,
 ) -> Result<()> {
-    if upload {
-        let mut input = fs::File::open(src)?;
-        let total = input.metadata()?.len();
-        let mut out = s
+    let mut input = fs::File::open(src)?;
+    let total = input.metadata()?.len();
+    let mut out = if created.get() {
+        // `done` counts only bytes the server acknowledged, so they are in
+        // the file; the file's size may include writes that never finished.
+        let at = done.get().min(s.stat(dst)?.size.unwrap_or(0));
+        let mut out = s.open_mode(dst, OpenFlags::WRITE, 0o600, OpenType::File)?;
+        out.seek(SeekFrom::Start(at))?;
+        input.seek(SeekFrom::Start(at))?;
+        done.set(at);
+        out
+    } else {
+        let out = s
             .open_mode(
                 dst,
                 OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
@@ -513,22 +581,36 @@ fn copy(
                 OpenType::File,
             )
             .context("Cannot create destination (it may already exist)")?;
-        if let Err(e) = transfer(&mut input, &mut out, cancelled, total, report)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| Ok(out.close()?))
-        {
-            drop(out);
-            let _ = s.unlink(dst);
-            return Err(e);
-        }
-    } else {
-        let mut input = s.open(src)?;
-        let total = input.stat()?.size.unwrap_or(0);
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(dst.parent().context("Invalid destination")?)?;
-        transfer(&mut input, &mut tmp, cancelled, total, report)?;
-        tmp.persist_noclobber(dst)?;
+        created.set(true);
+        out
+    };
+    transfer(&mut input, &mut out, done, total, cancelled, report)?;
+    Ok(out.close()?)
+}
+/// Downloads `src` into a temporary file beside `dst`, then moves it into
+/// place. A later call carries on with the same temporary file.
+fn get(
+    s: &Sftp,
+    src: &Path,
+    dst: &Path,
+    tmp: &mut Option<tempfile::NamedTempFile>,
+    done: &Cell<u64>,
+    cancelled: &AtomicBool,
+    report: Report,
+) -> Result<()> {
+    let mut input = s.open(src)?;
+    let total = input.stat()?.size.unwrap_or(0);
+    if tmp.is_none() {
+        let dir = dst.parent().context("Invalid destination")?;
+        *tmp = Some(tempfile::NamedTempFile::new_in(dir)?);
     }
+    let out = tmp.as_mut().expect("just created");
+    let at = done.get();
+    out.as_file().set_len(at)?;
+    out.seek(SeekFrom::Start(at))?;
+    input.seek(SeekFrom::Start(at))?;
+    transfer(&mut input, out, done, total, cancelled, report)?;
+    tmp.take().expect("just used").persist_noclobber(dst)?;
     Ok(())
 }
 
@@ -548,19 +630,21 @@ fn remove(s: &Sftp, path: &Path, dir: bool) -> Result<()> {
     Ok(s.rmdir(path)?)
 }
 
-/// Copies `input` to `out`, reporting progress at most ten times a second.
+/// Copies `input` to `out`, counting into `done` (which already holds what
+/// earlier tries copied) and reporting progress at most ten times a second.
 fn transfer(
     input: &mut impl Read,
     out: &mut impl Write,
-    cancelled: &AtomicBool,
+    done: &Cell<u64>,
     total: u64,
+    cancelled: &AtomicBool,
     report: Report,
 ) -> io::Result<()> {
     let mut buffer = [0u8; 65536];
     let start = Instant::now();
     let mut last = start;
-    let mut done = 0u64;
-    report(0, total, 0.0);
+    let from = done.get();
+    report(from, total.max(from), 0.0);
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::other("Transfer interrupted"));
@@ -570,12 +654,12 @@ fn transfer(
             return out.flush();
         }
         out.write_all(&buffer[..n])?;
-        done += n as u64;
+        done.set(done.get() + n as u64);
         let now = Instant::now();
         if now.duration_since(last) >= Duration::from_millis(100) {
             last = now;
-            let rate = done as f64 / now.duration_since(start).as_secs_f64();
-            report(done, total.max(done), rate);
+            let (done, secs) = (done.get(), now.duration_since(start).as_secs_f64());
+            report(done, total.max(done), (done - from) as f64 / secs);
         }
     }
 }
