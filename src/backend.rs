@@ -147,6 +147,11 @@ fn connect(p: &Profile, pass: &str) -> Result<Session> {
 pub struct Entry {
     pub path: PathBuf,
     pub dir: bool,
+    pub size: Option<u64>,
+}
+pub fn is_dotfile(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'))
 }
 pub enum Work {
     List(PathBuf, bool),
@@ -155,6 +160,7 @@ pub enum Work {
         upload: bool,
         src: PathBuf,
         dst: PathBuf,
+        cancel: Arc<AtomicBool>,
     },
     Delete {
         id: usize,
@@ -448,10 +454,11 @@ fn worker(
                         let entries = s
                             .readdir(&path)?
                             .into_iter()
-                            .filter(|(_, s)| s.is_dir() || s.is_file())
+                            .filter(|(p, s)| (s.is_dir() || s.is_file()) && !is_dotfile(p))
                             .map(|(path, s)| Entry {
                                 path,
                                 dir: s.is_dir(),
+                                size: (!s.is_dir()).then_some(s.size).flatten(),
                             })
                             .collect();
                         Ok(Event::Listing(path, entries, branch))
@@ -546,7 +553,19 @@ fn job(
             upload,
             src,
             dst,
+            cancel,
         } => {
+            let is_cancelled =
+                || cancelled.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
+            if is_cancelled() {
+                let msg = if cancel.load(Ordering::Acquire) {
+                    "Cancelled"
+                } else {
+                    "Interrupted"
+                };
+                let _ = files.send_blocking(Event::Job(id, msg.into(), true));
+                return true;
+            }
             let _ = files.send_blocking(Event::Job(id, "Transferring".into(), false));
             // Bytes safely at the destination, upload staging state, and the
             // download's temporary file all survive a reconnect so the next try
@@ -560,6 +579,9 @@ fn job(
             let mut stale_pool = from_pool;
             let (mut tries, mut resumed_at) = (0, 0);
             let res = loop {
+                if is_cancelled() {
+                    break Err(anyhow::anyhow!("Transfer cancelled"));
+                }
                 let attempt = match conn {
                     Ok(c) if upload => {
                         let fs = SftpFs(c);
@@ -569,18 +591,18 @@ fn job(
                             &dst,
                             &mut upload_state,
                             &done,
-                            cancelled,
+                            &is_cancelled,
                             &report,
                         )
                     }
                     Ok(c) => {
                         let fs = SftpFs(c);
-                        get(&fs, &src, &dst, &mut tmp, &done, cancelled, &report)
+                        get(&fs, &src, &dst, &mut tmp, &done, &is_cancelled, &report)
                     }
                     Err(e) => Err(anyhow::anyhow!("{e:#}")),
                 };
                 match attempt {
-                    Err(e) if !cancelled.load(Ordering::Acquire) && conn_lost(conn, &e) => {
+                    Err(e) if !is_cancelled() && conn_lost(conn, &e) => {
                         if stale_pool && done.get() == 0 {
                             stale_pool = false;
                             *conn = open_sftp(p, pass);
@@ -600,7 +622,17 @@ fn job(
                             false,
                         ));
                         *conn = Err(anyhow::anyhow!("Connection lost"));
-                        thread::sleep(Duration::from_secs(1 << (tries - 1)));
+                        let wait = Duration::from_secs(1 << (tries - 1));
+                        let deadline = Instant::now() + wait;
+                        while Instant::now() < deadline {
+                            if is_cancelled() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        if is_cancelled() {
+                            break Err(anyhow::anyhow!("Transfer cancelled"));
+                        }
                         *conn = open_sftp(p, pass);
                         if conn.is_ok() {
                             let _ =
@@ -610,13 +642,25 @@ fn job(
                     other => break other,
                 }
             };
+            let user_cancelled = cancel.load(Ordering::Acquire);
+            // If the user explicitly cancelled an upload, remove the `.part`
+            // staging file so we don't leave clutter on the server.
+            if user_cancelled
+                && upload
+                && let Some(part) = &upload_state.part
+                && let Ok(c) = conn
+            {
+                let _ = c.sftp.unlink(part);
+            }
             let ok = res.is_ok();
-            let _ = files.send_blocking(Event::Job(
-                id,
-                res.map(|_| "Complete".into())
-                    .unwrap_or_else(|e| format!("Failed · {e:#}")),
-                true,
-            ));
+            let status = if ok {
+                "Complete".into()
+            } else if user_cancelled {
+                "Cancelled".into()
+            } else {
+                format!("Failed · {:#}", res.unwrap_err())
+            };
+            let _ = files.send_blocking(Event::Job(id, status, true));
             ok
         }
         Work::Delete {
@@ -648,6 +692,7 @@ fn job(
     }
 }
 type Report<'a> = &'a dyn Fn(u64, u64, f64);
+type Cancelled<'a> = &'a dyn Fn() -> bool;
 
 struct RemoteStat {
     size: Option<u64>,
@@ -806,7 +851,7 @@ fn put(
     dst: &Path,
     state: &mut UploadState,
     done: &Cell<u64>,
-    cancelled: &AtomicBool,
+    cancelled: Cancelled,
     report: Report,
 ) -> Result<()> {
     let mut input = fs::File::open(src).map_err(local_err)?;
@@ -865,6 +910,7 @@ fn put(
                             report,
                         )?;
                         out.close()?;
+                        ensure!(!cancelled(), "Transfer cancelled");
                         replace_remote(s, &part, dst)?;
                         return Ok(());
                     }
@@ -941,6 +987,7 @@ fn put(
         report,
     )?;
     out.close()?;
+    ensure!(!cancelled(), "Transfer cancelled");
     if let Some(part) = &state.part {
         replace_remote(s, part, dst)?;
     }
@@ -1020,7 +1067,7 @@ fn get(
     dst: &Path,
     tmp: &mut Option<tempfile::NamedTempFile>,
     done: &Cell<u64>,
-    cancelled: &AtomicBool,
+    cancelled: Cancelled,
     report: Report,
 ) -> Result<()> {
     if dst.is_dir() {
@@ -1050,6 +1097,7 @@ fn get(
         cancelled,
         report,
     )?;
+    ensure!(!cancelled(), "Transfer cancelled");
     out.flush().map_err(local_err)?;
     // Close our file handle before renaming so Windows does not collide with
     // open handles or antivirus scanners during MoveFileExW.
@@ -1091,7 +1139,7 @@ fn transfer(
     out: &mut impl Write,
     done: &Cell<u64>,
     total: u64,
-    cancelled: &AtomicBool,
+    cancelled: Cancelled,
     report: Report,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; IN_FLIGHT];
@@ -1101,7 +1149,7 @@ fn transfer(
     let from = done.get();
     report(from, total.max(from), 0.0);
     loop {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled() {
             return Err(io::Error::other("Transfer interrupted"));
         }
         // Make room once half the buffer is spent, so each byte is moved at
@@ -1375,6 +1423,9 @@ mod tests {
     }
 
     fn noop_report(_: u64, _: u64, _: f64) {}
+    fn never_cancelled() -> bool {
+        false
+    }
 
     #[test]
     fn download_overwrites_existing_file() {
@@ -1388,14 +1439,13 @@ mod tests {
 
         let mut tmp = None;
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
         get(
             &sftp,
             remote_path,
             &local_path,
             &mut tmp,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .expect("re-downloading over an existing file should succeed");
@@ -1416,14 +1466,13 @@ mod tests {
 
             let mut tmp = None;
             let done = Cell::new(0);
-            let cancelled = AtomicBool::new(false);
             get(
                 &sftp,
                 &remote_path,
                 &local_path,
                 &mut tmp,
                 &done,
-                &cancelled,
+                &never_cancelled,
                 &noop_report,
             )
             .unwrap();
@@ -1443,14 +1492,13 @@ mod tests {
 
         let mut tmp = None;
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
         let err = get(
             &sftp,
             remote_path,
             &local_path,
             &mut tmp,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .unwrap_err();
@@ -1472,7 +1520,6 @@ mod tests {
 
         let mut tmp = None;
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
 
         let err = get(
             &flaky,
@@ -1480,7 +1527,7 @@ mod tests {
             &local_path,
             &mut tmp,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .unwrap_err();
@@ -1498,7 +1545,7 @@ mod tests {
             &local_path,
             &mut tmp,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .unwrap();
@@ -1520,14 +1567,13 @@ mod tests {
 
         let mut state = UploadState::default();
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
         put(
             &sftp,
             &local_path,
             remote_path,
             &mut state,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .expect("uploading over an existing remote file should succeed");
@@ -1552,14 +1598,13 @@ mod tests {
 
         let mut state = UploadState::default();
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
         put(
             &sftp,
             &local_path,
             remote_path,
             &mut state,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .expect("upload should succeed");
@@ -1583,14 +1628,13 @@ mod tests {
         sftp.write_remote(&part_path, &payload[..90_000]);
         let mut state = UploadState::default();
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
         put(
             &sftp,
             &local_path,
             remote_path,
             &mut state,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .unwrap();
@@ -1607,7 +1651,7 @@ mod tests {
             remote_path,
             &mut state,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .unwrap();
@@ -1628,7 +1672,6 @@ mod tests {
 
         let mut state = UploadState::default();
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
 
         let err = put(
             &sftp,
@@ -1636,7 +1679,7 @@ mod tests {
             remote_path,
             &mut state,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .unwrap_err();
@@ -1657,7 +1700,7 @@ mod tests {
             remote_path,
             &mut state,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .unwrap();
@@ -1677,14 +1720,13 @@ mod tests {
 
         let mut state = UploadState::default();
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
         let err = put(
             &sftp,
             &local_path,
             remote_path,
             &mut state,
             &done,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .unwrap_err();
@@ -1742,17 +1784,61 @@ mod tests {
             interrupted: false,
         };
         let done = Cell::new(0);
-        let cancelled = AtomicBool::new(false);
         transfer(
             &mut r,
             &mut w,
             &done,
             payload.len() as u64,
-            &cancelled,
+            &never_cancelled,
             &noop_report,
         )
         .expect("EINTR should be retried");
         assert_eq!(w.out, payload);
         assert_eq!(done.get(), payload.len() as u64);
+    }
+
+    #[test]
+    fn download_and_upload_cancel_preserve_existing_files() {
+        let sftp = FakeSftp::new();
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_path = Path::new("/data.sql");
+        let local_path = local_dir.path().join("data.sql");
+
+        sftp.write_remote(remote_path, b"remote payload");
+        fs::write(&local_path, b"local payload").unwrap();
+
+        let always_cancelled = || true;
+
+        let mut tmp = None;
+        let done = Cell::new(0);
+        assert!(
+            get(
+                &sftp,
+                remote_path,
+                &local_path,
+                &mut tmp,
+                &done,
+                &always_cancelled,
+                &noop_report,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&local_path).unwrap(), b"local payload");
+
+        let mut state = UploadState::default();
+        let done = Cell::new(0);
+        assert!(
+            put(
+                &sftp,
+                &local_path,
+                remote_path,
+                &mut state,
+                &done,
+                &always_cancelled,
+                &noop_report,
+            )
+            .is_err()
+        );
+        assert_eq!(sftp.read_remote(remote_path), b"remote payload");
     }
 }

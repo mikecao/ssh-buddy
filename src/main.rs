@@ -172,19 +172,28 @@ struct Job {
     /// Destination `(upload, dst)` while a transfer is in flight, used to
     /// prevent two concurrent jobs from racing on the same target file.
     target: Option<(bool, PathBuf)>,
+    /// Per-transfer cancellation flag (`None` for deletes).
+    cancel: Option<Arc<AtomicBool>>,
     /// Still in progress on the server.
     running: bool,
     /// Bytes copied, total bytes and average bytes per second while running.
     progress: Option<(u64, u64, f64)>,
 }
 impl Job {
-    fn new(id: usize, title: String, target: Option<(bool, PathBuf)>, sent: bool) -> Self {
+    fn new(
+        id: usize,
+        title: String,
+        target: Option<(bool, PathBuf)>,
+        cancel: Option<Arc<AtomicBool>>,
+        sent: bool,
+    ) -> Self {
         let state = if sent { "Starting" } else { "Disconnected" };
         Self {
             id,
             title,
             state: state.into(),
             target,
+            cancel,
             running: sent,
             progress: None,
         }
@@ -323,6 +332,7 @@ impl Tab {
             if local { "Upload" } else { "Download" },
             basename(&src)
         );
+        let cancel = Arc::new(AtomicBool::new(false));
         let ok = l
             .files
             .send(Work::Copy {
@@ -330,9 +340,11 @@ impl Tab {
                 upload: local,
                 src,
                 dst: dst.clone(),
+                cancel: cancel.clone(),
             })
             .is_ok();
-        self.jobs.push(Job::new(id, title, Some((local, dst)), ok));
+        self.jobs
+            .push(Job::new(id, title, Some((local, dst)), Some(cancel), ok));
     }
     /// What deleting the selection on one side would remove, for the
     /// confirmation dialog. None if nothing is selected.
@@ -392,12 +404,21 @@ impl Tab {
             id,
             format!("Delete  {}", basename(&path)),
             None,
+            None,
             ok,
         ));
         if self.selection[side].as_ref() == Some(&path) {
             self.selection[side] = None;
         }
         self.branches[side].retain(|p, _| !p.starts_with(&path));
+    }
+    fn cancel_job(&mut self, id: usize) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id && j.running)
+            && let Some(flag) = &job.cancel
+        {
+            flag.store(true, Ordering::Release);
+            job.state = "Cancelling…".into();
+        }
     }
     fn clear_completed(&mut self) {
         self.jobs.retain(|job| job.running);
@@ -460,7 +481,14 @@ impl Tab {
             }
             Event::Job(id, s, done) => {
                 if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
-                    job.state = s;
+                    let cancelling = !done
+                        && job
+                            .cancel
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire));
+                    if !cancelling {
+                        job.state = s;
+                    }
                     if done {
                         job.running = false;
                         if let Some((_, total, _)) = job.progress.take()
@@ -484,9 +512,14 @@ fn local_entries(path: &Path) -> std::io::Result<Vec<Entry>> {
         .filter_map(|e| {
             let e = e.ok()?;
             let ty = e.file_type().ok()?;
-            (ty.is_file() || ty.is_dir()).then(|| Entry {
-                path: e.path(),
+            let path = e.path();
+            ((ty.is_file() || ty.is_dir()) && !backend::is_dotfile(&path)).then(|| Entry {
+                path,
                 dir: ty.is_dir(),
+                size: ty
+                    .is_file()
+                    .then(|| e.metadata().ok().map(|m| m.len()))
+                    .flatten(),
             })
         })
         .collect();
@@ -938,6 +971,7 @@ impl Buddy {
                         .flex()
                         .justify_between()
                         .items_center()
+                        .gap_4()
                         .px_2()
                         .py_1()
                         .hover(|el| el.bg(rgb(PANEL)))
@@ -958,6 +992,14 @@ impl Buddy {
                                 .when(is_dir, |el| el.child(folder_icon(expanded)))
                                 .child(div().truncate().child(basename(&p))),
                         )
+                        .when_some(e.size, |el, size| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(0x8899a6))
+                                    .child(human_size(size)),
+                            )
+                        })
                         .when(is_dir, |el| {
                             let p = p.clone();
                             let external = p.clone();
@@ -1139,7 +1181,15 @@ impl Buddy {
                             .overflow_y_scroll()
                             .p_2()
                             .children(t.jobs.iter().rev().map(|job| {
-                                let detail = if job.running && job.state.starts_with("Reconnecting")
+                                let job_id = job.id;
+                                let cancellable = job.running
+                                    && job
+                                        .cancel
+                                        .as_ref()
+                                        .is_some_and(|flag| !flag.load(Ordering::Acquire));
+                                let detail = if job.running
+                                    && (job.state.starts_with("Reconnecting")
+                                        || job.state == "Cancelling…")
                                 {
                                     job.state.clone()
                                 } else {
@@ -1151,6 +1201,7 @@ impl Buddy {
                                     }
                                 };
                                 div()
+                                    .id(("job", job_id))
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -1159,9 +1210,26 @@ impl Buddy {
                                         div()
                                             .flex()
                                             .justify_between()
+                                            .items_center()
                                             .gap_4()
                                             .child(div().truncate().child(job.title.clone()))
-                                            .child(div().flex_shrink_0().child(detail)),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .flex_shrink_0()
+                                                    .child(detail)
+                                                    .when(cancellable, |el| {
+                                                        el.child(button(
+                                                            "Cancel",
+                                                            c,
+                                                            move |s, _, _| {
+                                                                s.tabs[i].cancel_job(job_id);
+                                                            },
+                                                        ))
+                                                    }),
+                                            ),
                                     )
                                     .when_some(job.progress, |el, (done, total, _)| {
                                         let fraction = if total == 0 {
