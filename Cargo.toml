@@ -1,0 +1,29 @@
+[package]
+name = "ssh-buddy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-channel = "2"
+gpui = "=0.2.2"
+gpui-component = "=0.5.1"
+ssh2 = "0.9"
+vt100 = "0.15"
+rfd = "0.16"
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.dev]
+debug = 0
+
+[features]
+openssl-keys = ["ssh2/openssl-on-win32"]

@@ -1,0 +1,2 @@
+// GPUI loads icon resource 1 from the executable for the window class.
+1 ICON "assets/app.ico"
